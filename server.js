@@ -476,7 +476,7 @@ function buildSocketHelloPayload() {
     ip: getLocalIPv4(),
     port: PORT,
     printerName: CURRENT_PRINTER,
-    capabilities: ['print_ghtk_label', 'print_viettelpost', 'print_return_to_workshop_slip', 'print_other_carrier_ship'],
+    capabilities: ['print_ghtk_label', 'print_viettelpost', 'print_ghn', 'print_return_to_workshop_slip', 'print_other_carrier_ship'],
     ts: Date.now()
   };
 }
@@ -494,6 +494,69 @@ async function handleGatewayCommand(payload) {
   if (messageType === 'ping' || messageType === 'heartbeat') {
     console.log('[SOCKET] → Phản hồi pong');
     emitSocketEvent('gateway_status', { type: 'pong', deviceId: getSocketDeviceId(), ts: Date.now() });
+    return;
+  }
+
+  // ── Xử lý lệnh in GHN (nhận list URL + orders/accountName) ──
+  const isGhn = ['print_ghn', 'ghn_print'].includes(messageType);
+  if (isGhn) {
+    let urls = [];
+    if (Array.isArray(payload.urls)) urls = payload.urls;
+    else if (Array.isArray(payload.links)) urls = payload.links;
+    else if (typeof payload.url === 'string') urls = [payload.url];
+    else if (typeof payload.link === 'string') urls = [payload.link];
+
+    const orders = Array.isArray(payload.orders) ? payload.orders : [];
+    const fallbackAccountName = orders.length > 0 ? String(orders[0]?.accountName || '').trim() : '';
+    const urlAccountNames = Array.isArray(payload.urlAccountNames)
+      ? payload.urlAccountNames.map((n) => String(n || '').trim())
+      : urls.map(() => fallbackAccountName);
+
+    const requestId = String(payload.requestId || payload.request_id || payload.id || crypto.randomUUID());
+    console.log(`[SOCKET][GHN] ▶ Bắt đầu in ${urls.length} URL GHN | requestId=${requestId}`);
+    urls.forEach((u, i) => {
+      const acc = urlAccountNames[i] ? ` [TK: ${urlAccountNames[i]}]` : '';
+      console.log(`[SOCKET][GHN]   [${i + 1}/${urls.length}] ${u}${acc}`);
+    });
+
+    emitSocketEvent('gateway_command_ack', {
+      type: 'ghn_print_ack',
+      requestId,
+      deviceId: getSocketDeviceId(),
+      status: 'received',
+      urlCount: urls.length,
+      ts: Date.now()
+    });
+    try {
+      const results = await printGhnUrls(urls, `ws:${requestId}`, urlAccountNames);
+      const ok = results.filter(r => r.status === 'success').length;
+      const fail = results.filter(r => r.status === 'error').length;
+      console.log(`[SOCKET][GHN] ✔ Hoàn thành requestId=${requestId} | Thành công: ${ok}, Lỗi: ${fail}`);
+      results.forEach(r => {
+        if (r.status === 'success') console.log(`[SOCKET][GHN]   ✔ ${r.url}`);
+        else console.error(`[SOCKET][GHN]   ✘ ${r.url} → ${r.message}`);
+      });
+      emitSocketEvent('gateway_command_result', {
+        type: 'ghn_print_result',
+        requestId,
+        deviceId: getSocketDeviceId(),
+        status: 'success',
+        count: results.length,
+        results,
+        ts: Date.now()
+      });
+    } catch (err) {
+      const message = String(err.message || err);
+      console.error(`[SOCKET][GHN] ✘ Lỗi requestId=${requestId}: ${message}`);
+      emitSocketEvent('gateway_command_result', {
+        type: 'ghn_print_result',
+        requestId,
+        deviceId: getSocketDeviceId(),
+        status: 'error',
+        message,
+        ts: Date.now()
+      });
+    }
     return;
   }
 
@@ -1687,6 +1750,41 @@ async function printViettelPostUrls(urls, source) {
       const message = String(e.message || e);
       results.push({ url, status: 'error', message });
       console.error(`[VTP] Lỗi in URL ${url}: ${message}`);
+    }
+  }
+  return results;
+}
+
+/**
+ * In danh sách URL GHN (A5) và đóng dấu tên tài khoản GHN nếu có
+ */
+async function printGhnUrls(urls, source, accountNames = []) {
+  if (!Array.isArray(urls) || !urls.length) throw new Error('Thiếu danh sách URL GHN');
+  const validEntries = urls
+    .map((u, idx) => ({ url: String(u || '').trim(), accountName: String(accountNames[idx] || '').trim() }))
+    .filter(item => item.url);
+  if (!validEntries.length) throw new Error('Danh sách URL GHN rỗng hoặc không hợp lệ');
+
+  const results = [];
+  for (const { url, accountName } of validEntries) {
+    try {
+      console.log(`[GHN] Bắt đầu in URL: ${url}${accountName ? ` [TK: ${accountName}]` : ''} từ ${source}`);
+      const pdfPath = await renderUrlToPdf(url);
+      if (accountName) {
+        const rawBuf = fs.readFileSync(pdfPath);
+        const stampedBuf = await stampGhtkLabelPdf(rawBuf, accountName);
+        fs.writeFileSync(pdfPath, stampedBuf);
+      }
+      const printResult = await sendToPrinterPdf(pdfPath, CURRENT_PRINTER, { keepFile: true });
+      setTimeout(() => {
+        try { fs.rmSync(path.dirname(pdfPath), { recursive: true, force: true }); } catch { }
+      }, 60000);
+      results.push({ url, status: 'success', result: printResult });
+      console.log(`[GHN] In thành công URL: ${url}`);
+    } catch (e) {
+      const message = String(e.message || e);
+      results.push({ url, status: 'error', message });
+      console.error(`[GHN] Lỗi in URL ${url}: ${message}`);
     }
   }
   return results;

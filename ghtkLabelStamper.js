@@ -91,32 +91,37 @@ async function stampGhtkLabelPdf(pdfBuffer, accountName) {
     const boxPaddingY = 4;
     const boxWidth = textWidth + boxPaddingX * 2;
     const boxHeight = fontSizeMain + boxPaddingY * 2;
-
-    // Vị trí: Góc trên cùng bên phải của tem
     const marginRight = 10;
     const marginTop = 8;
-    const boxX = Math.max(10, pageWidth - boxWidth - marginRight);
-    const boxY = Math.max(10, pageHeight - boxHeight - marginTop);
 
-    // Vẽ khung nền trắng viền đen
-    firstPage.drawRectangle({
-      x: boxX,
-      y: boxY,
-      width: boxWidth,
-      height: boxHeight,
-      color: rgb(1, 1, 1),
-      borderColor: rgb(0, 0, 0),
-      borderWidth: 1.5,
-    });
+    for (const page of pages) {
+      const pageWidth = page.getWidth();
+      const pageHeight = page.getHeight();
 
-    // Vẽ tên tài khoản (căn giữa khung)
-    firstPage.drawText(mainText, {
-      x: boxX + (boxWidth - textWidth) / 2,
-      y: boxY + (boxHeight - 0.72 * fontSizeMain) / 2,
-      size: fontSizeMain,
-      font,
-      color: rgb(0, 0, 0),
-    });
+      // Vị trí: Góc trên cùng bên phải của tem
+      const boxX = Math.max(10, pageWidth - boxWidth - marginRight);
+      const boxY = Math.max(10, pageHeight - boxHeight - marginTop);
+
+      // Vẽ khung nền trắng viền đen
+      page.drawRectangle({
+        x: boxX,
+        y: boxY,
+        width: boxWidth,
+        height: boxHeight,
+        color: rgb(1, 1, 1),
+        borderColor: rgb(0, 0, 0),
+        borderWidth: 1.5,
+      });
+
+      // Vẽ tên tài khoản (căn giữa khung)
+      page.drawText(mainText, {
+        x: boxX + (boxWidth - textWidth) / 2,
+        y: boxY + (boxHeight - 0.72 * fontSizeMain) / 2,
+        size: fontSizeMain,
+        font,
+        color: rgb(0, 0, 0),
+      });
+    }
 
     const modifiedBytes = await pdfDoc.save();
     return Buffer.from(modifiedBytes);
