@@ -1751,6 +1751,108 @@ async function launchHeadlessBrowser() {
 }
 
 /**
+ * Ẩn các phần tử HTML chứa thông tin sản phẩm và tiền thu hộ trên nhãn VTP/GHN
+ * trước khi Puppeteer xuất ra PDF.
+ */
+async function sanitizeLabelHtmlInPage(page) {
+  await page.evaluate(() => {
+    const normalize = (s) =>
+      String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'D')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+
+    const PROTECTED_RE =
+      /khong xem hang|cho xem hang|khong cho xem|dong kiem|dat ngay|ghi chu|chu ky|luu y|khoi luong toi da|chi dan giao/;
+    const COD_RE = /tien thu ho|tien thu nguoi nhan|\bthu ho\b/;
+    const PROD_RE = /noi dung hang hoa|noi dung hang|danh sach san pham/;
+    const AMOUNT_RE = /^[\s\d.,đdvnđ:\-\/()]*$/i;
+
+    const hasProtectedContent = (el) => {
+      if (!el) return true;
+      if (el.querySelector && el.querySelector('img, svg, canvas')) return true;
+      return PROTECTED_RE.test(normalize(el.textContent || ''));
+    };
+
+    const findSafeContainer = (node, maxChars = 220) => {
+      let cur = node.parentElement;
+      let best = cur;
+      while (cur && cur !== document.body) {
+        if (hasProtectedContent(cur)) break;
+        const len = (cur.textContent || '').trim().length;
+        if (len > maxChars) break;
+        best = cur;
+        const tag = cur.tagName;
+        if (tag === 'TR' || tag === 'TD' || tag === 'DIV' || tag === 'P') {
+          // Tiếp tục thử lên 1 cấp nếu cấp cha cũng an toàn và gọn
+          if (cur.parentElement && !hasProtectedContent(cur.parentElement) && (cur.parentElement.textContent || '').trim().length <= maxChars) {
+            cur = cur.parentElement;
+            continue;
+          }
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      return best;
+    };
+
+    const hideElement = (el) => {
+      if (!el || hasProtectedContent(el)) return;
+      el.style.visibility = 'hidden';
+    };
+
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const textNodes = [];
+    let current;
+    while ((current = walker.nextNode())) {
+      if (current.nodeValue && current.nodeValue.trim()) {
+        textNodes.push(current);
+      }
+    }
+
+    for (const node of textNodes) {
+      const norm = normalize(node.nodeValue);
+      if (!norm) continue;
+
+      if (COD_RE.test(norm)) {
+        const container = findSafeContainer(node, 160);
+        if (container && !hasProtectedContent(container)) {
+          hideElement(container);
+          const next = container.nextElementSibling;
+          if (next && !hasProtectedContent(next)) {
+            const nextNorm = normalize(next.textContent || '');
+            if (AMOUNT_RE.test(nextNorm) || /\d/.test(nextNorm)) {
+              hideElement(next);
+            }
+          }
+        }
+      }
+
+      if (PROD_RE.test(norm)) {
+        const container = findSafeContainer(node, 450);
+        if (container && !hasProtectedContent(container)) {
+          hideElement(container);
+          let sib = container.nextElementSibling;
+          let steps = 0;
+          while (sib && steps < 12) {
+            if (hasProtectedContent(sib) || sib.tagName === 'HR') break;
+            const sibNorm = normalize(sib.textContent || '');
+            if (/^(ghi chu|chu ky|luu y|tien thu|khoi luong|chi dan)/.test(sibNorm)) break;
+            hideElement(sib);
+            sib = sib.nextElementSibling;
+            steps++;
+          }
+        }
+      }
+    }
+  });
+}
+
+/**
  * Dùng puppeteer-core render URL VTP thành PDF A5 portrait.
  * Inject CSS override để nhãn VTP vừa đúng khổ A5 (gốc là A4 + grid 2 cột).
  * Trả về filePath của PDF tạm.
@@ -1780,10 +1882,20 @@ async function renderUrlToPdf(url) {
     const page = await browser.newPage();
     await page.setViewport({ width: 800, height: 1200, deviceScaleFactor: 1 });
 
-    await page.goto(url, { waitUntil: 'networkidle0', timeout: 30000 });
+    const response = await page.goto(url, { waitUntil: 'networkidle0', timeout: 30000 });
+    const ctype = String(response?.headers?.()['content-type'] || '').toLowerCase();
+    if (ctype.includes('application/pdf')) {
+      const pdfBuf = await response.buffer();
+      fs.writeFileSync(pdfPath, pdfBuf);
+      const stat = fs.statSync(pdfPath);
+      console.log(`[VTP] URL trả về PDF trực tiếp (${stat.size} bytes): ${pdfPath}`);
+      return pdfPath;
+    }
+
     await new Promise((r) => setTimeout(r, 800));
 
     await page.addStyleTag({ content: getVtpPrintCss() });
+    await sanitizeLabelHtmlInPage(page);
     await new Promise((r) => setTimeout(r, 300));
 
     await page.pdf({
