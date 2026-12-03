@@ -419,9 +419,11 @@ function normalizeGhtkPrintJobs(input) {
   let rawList = [];
   let rootOriginal = undefined;
   let rootPageSize = undefined;
+  let rootUrls = undefined;
   if (input && typeof input === 'object' && !Array.isArray(input)) {
     rootOriginal = input.original || input.orientation || input.printOrientation;
     rootPageSize = input.page_size || input.pageSize || input.paperSize;
+    if (Array.isArray(input.urls)) rootUrls = input.urls;
   }
   if (Array.isArray(input)) {
     rawList = input;
@@ -441,11 +443,13 @@ function normalizeGhtkPrintJobs(input) {
   }
 
   const jobs = [];
-  for (const item of rawList) {
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
     if (!item) continue;
+    const fallbackUrl = rootUrls && rootUrls[i] ? String(rootUrls[i]).trim() : undefined;
     if (typeof item === 'string') {
       const code = item.trim();
-      if (code) jobs.push({ tracking: code, original: rootOriginal, pageSize: rootPageSize });
+      if (code) jobs.push({ tracking: code, labelUrl: fallbackUrl, original: rootOriginal, pageSize: rootPageSize });
     } else if (typeof item === 'object') {
       const code = String(item.tracking || item.trackingOrder || item.tracking_order || item.orderCode || item.code || '').trim();
       if (code) {
@@ -455,6 +459,7 @@ function normalizeGhtkPrintJobs(input) {
           accountName: item.accountName ? String(item.accountName).trim() : undefined,
           token: item.token ? String(item.token).trim() : undefined,
           partnerCode: item.partnerCode ? String(item.partnerCode).trim() : undefined,
+          labelUrl: item.labelUrl ? String(item.labelUrl).trim() : fallbackUrl,
           original: item.original || item.orientation || rootOriginal,
           pageSize: item.pageSize || item.page_size || rootPageSize,
         });
@@ -1335,6 +1340,68 @@ app.post('/print', (req, res) => {
   }
 });
 
+function fetchGhtkPdfFromBackendUrl(labelUrl, tracking, accountName, printOptions = {}) {
+  return new Promise((resolve, reject) => {
+    const currentCfg = configManager.get();
+    const orient = String(printOptions.original || printOptions.orientation || currentCfg.printOrientation || 'portrait').toLowerCase();
+    const original = orient === 'landscape' ? 'landscape' : 'portrait';
+    const pageSize = String(printOptions.page_size || printOptions.pageSize || currentCfg.ghtkPageSize || 'A6').toUpperCase();
+
+    let targetUrl;
+    try {
+      targetUrl = new URL(labelUrl);
+      if (!targetUrl.searchParams.has('original')) targetUrl.searchParams.set('original', original);
+      if (!targetUrl.searchParams.has('page_size')) targetUrl.searchParams.set('page_size', pageSize);
+    } catch (err) {
+      return reject(err);
+    }
+
+    const authToken = getSocketAuthToken();
+    const client = targetUrl.protocol === 'https:' ? https : http;
+    const req = client.request(
+      targetUrl,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/pdf',
+          'User-Agent': 'vivu-printer/1.0',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+      },
+      (res) => {
+        const ctype = String(res.headers['content-type'] || '');
+        const chunks = [];
+        res.on('data', (d) => chunks.push(d));
+        res.on('end', async () => {
+          let buf = Buffer.concat(chunks);
+          if (res.statusCode === 200 && ctype.includes('application/pdf')) {
+            try {
+              if (accountName) {
+                console.log(`[GHTK] Đóng dấu tên tài khoản "${accountName}" lên tem ${tracking}`);
+                buf = await stampGhtkLabelPdf(buf, accountName);
+              }
+              if (ensureSaveDir()) {
+                const saved = await savePdfToDir(buf, `GHTK_${tracking}`);
+                return resolve({ filePath: saved, persisted: true });
+              }
+              const tmp = await createTempPdfFile(buf);
+              return resolve({ filePath: tmp, persisted: false });
+            } catch (e) {
+              return reject(e);
+            }
+          }
+          reject(new Error(`Backend GHTK label trả về ${res.statusCode} (${ctype}): ${buf.toString('utf8').slice(0, 300)}`));
+        });
+      }
+    );
+    req.on('error', (e) => reject(e));
+    req.setTimeout(20000, () => {
+      req.destroy(new Error('Timeout gọi backend lấy nhãn GHTK'));
+    });
+    req.end();
+  });
+}
+
 function fetchGhtkPdf(tracking, token, clientSource, accountName, printOptions = {}) {
   return new Promise((resolve, reject) => {
     const currentCfg = configManager.get();
@@ -1450,25 +1517,37 @@ async function printGhtkLabels(input, source) {
     let token = job.token || '';
     let clientSource = job.partnerCode || '';
     let accountName = job.accountName || '';
+    let labelUrl = job.labelUrl || '';
     const printOptions = {
       original: job.original,
       pageSize: job.pageSize,
     };
 
-    // 1. Nếu chưa có token (in trực tiếp qua LAN HTTP / UI thủ công), thử tra cứu từ Backend
-    if (!token) {
+    // 1. Nếu chưa có token hoặc labelUrl (in trực tiếp qua LAN HTTP / UI thủ công), thử tra cứu từ Backend
+    if (!token || !labelUrl) {
       const backendInfo = await queryBackendForGhtkPrintInfo(code);
-      if (backendInfo && backendInfo.token) {
-        token = backendInfo.token;
+      if (backendInfo) {
+        if (!token && backendInfo.token) token = backendInfo.token;
         clientSource = backendInfo.partnerCode || clientSource;
         accountName = backendInfo.accountName || accountName;
+        if (!labelUrl && backendInfo.labelUrl) labelUrl = backendInfo.labelUrl;
         console.log(`[GHTK] Đã tra cứu tài khoản từ backend cho ${code}: "${accountName}"`);
       }
     }
 
-    // 2. Nếu vẫn chưa có token, thử lần lượt qua bể tài khoản đã sync từ server
+    // 1b. Ưu tiên tải PDF đã che thông tin sản phẩm & COD từ Backend
     let preFetchedResult = null;
-    if (!token && syncedGhtkAccounts && syncedGhtkAccounts.length > 0) {
+    if (labelUrl) {
+      try {
+        console.log(`[GHTK] Tải nhãn đã che từ backend cho ${code}`);
+        preFetchedResult = await fetchGhtkPdfFromBackendUrl(labelUrl, code, accountName, printOptions);
+      } catch (backendErr) {
+        console.warn(`[GHTK] Tải nhãn từ backend thất bại cho ${code}, fallback sang GHTK trực tiếp: ${backendErr.message}`);
+      }
+    }
+
+    // 2. Nếu vẫn chưa có token, thử lần lượt qua bể tài khoản đã sync từ server
+    if (!token && !preFetchedResult && syncedGhtkAccounts && syncedGhtkAccounts.length > 0) {
       console.log(`[GHTK] Đang dò tìm tài khoản cho ${code} trong ${syncedGhtkAccounts.length} tài khoản đồng bộ...`);
       for (const acc of syncedGhtkAccounts) {
         if (!acc.token) continue;
